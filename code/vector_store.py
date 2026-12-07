@@ -41,6 +41,15 @@ class ToolVectorStore:
         vectors = encoder.encode(
             summaries, normalize_embeddings=True, show_progress_bar=False
         ).astype("float32")
+        if vectors.shape[1] != self.dim:
+            if self.index.ntotal:
+                raise ValueError(
+                    f"encoder gives {vectors.shape[1]}-dim vectors, but this store "
+                    f"already holds {self.dim}-dim ones from another encoder"
+                )
+            # An empty store takes the encoder's width (384 MiniLM, 1024 bge-large).
+            self.dim = vectors.shape[1]
+            self.index = faiss.IndexFlatIP(self.dim)
         self.index.add(vectors)
         for t in tools:
             self.tool_ids.append(t["id"])

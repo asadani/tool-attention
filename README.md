@@ -37,7 +37,8 @@ payload.
     ├── lazy_loader.py           # LRU-cached full-schema loader
     ├── tool_attention.py        # before_model / after_model middleware
     ├── build_catalog.py         # generates the 120-tool synthetic testbed
-    └── benchmark.py             # token-counting harness
+    ├── benchmark.py             # token-counting harness
+    └── calibrate.py             # threshold sweep over labelled requests
 ```
 
 ---
@@ -78,6 +79,10 @@ Expected output (seed 42, 120 tools, 7 queries):
 | Tool Attention: first turn (P1+P2)  |       5,459 |       90.5% |
 ```
 
+Token counts are `cl100k_base` tokens of the tool JSON. A provider counts
+the same tools in its own tokenizer and its own tool-definition format, so its
+bill differs in absolute terms; the relative reduction is what carries over.
+
 Under prompt caching the steady-state per-turn cost is dominated by Phase-2
 (the full schemas for the top-\(k\) active tools); Phase-1 is cached after
 the first turn.
@@ -86,7 +91,10 @@ the first turn.
 
 ## Minimal library usage
 
+Run from `code/` after the Quick start, which writes the catalog this uses.
+
 ```python
+import json
 from pathlib import Path
 import tiktoken
 from sentence_transformers import SentenceTransformer
@@ -101,15 +109,11 @@ count = lambda s: len(enc.encode(s))
 
 encoder = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
 
-tools = [
-    {"id": "github__list_open_prs",
-     "summary": "List open GitHub pull requests filtered by label and assignee."},
-    {"id": "slack__search",
-     "summary": "Search Slack messages by channel, author, and time range."},
-    # ... hundreds more
-]
+# Each tool: {"id": ..., "summary": ...}; its full schema lives in
+# catalog/schemas/<id>.json for the lazy loader.
+tools = json.loads(Path("catalog/tools.json").read_text())
 
-store = ToolVectorStore(dim=384)
+store = ToolVectorStore(dim=384)   # MiniLM's width; an empty store adopts the encoder's
 store.add_tools(tools, encoder)
 
 loader = LazySchemaLoader(registry_path=Path("catalog/schemas"))
@@ -130,9 +134,14 @@ state satisfies the tool's preconditions (auth scopes, workflow milestones,
 etc.):
 
 ```python
+GITHUB_WRITES = ("create", "close", "comment")   # verbs in the synthetic catalog
+
 def allowed(tool_id: str) -> bool:
-    if tool_id.startswith("github__") and not state.authenticated("github:write"):
-        return False
+    # `state` is your agent's own state; here, the scopes it is signed in for.
+    if tool_id.startswith("github__"):
+        verb = tool_id.split("__")[1].split("_")[0]
+        if verb in GITHUB_WRITES and not state.authenticated("github:write"):
+            return False   # read tools stay available without write access
     return True
 
 result = ta.before_model(query, precondition_check=allowed)
@@ -154,14 +163,13 @@ if err:
 
 ## LangGraph / LangChain 1.0 middleware
 
-The `before_model` and `after_model` methods match the LangGraph middleware
-contract. A minimal wiring:
-
-```python
-from langgraph.graph import StateGraph
-# ... build graph ...
-graph.add_middleware(before_model=ta.before_model, after_model=ta.after_model)
-```
+`before_model` and `after_model` are plain methods: `before_model` takes the
+user's message and returns the tools for this turn, `after_model` checks the
+tool the model asked for. LangGraph and LangChain are not dependencies of this
+repo; to use Tool Attention in either, call the two methods from the
+framework's own hook that runs before and after the model (in LangChain 1.0, a
+middleware object passed to the agent), passing the latest user message rather
+than the whole agent state.
 
 The Phase-1 summary pool should be placed in the **stable prefix** of the
 prompt (so it stays inside the prompt-cache boundary), and Phase-2 full
@@ -173,13 +181,17 @@ schemas immediately before the user's current message.
 
 * **Swap the encoder**: instantiate a different `SentenceTransformer` (e.g.
   `BAAI/bge-large-en-v1.5`) and pass it into both `ToolVectorStore.add_tools`
-  and `IntentRouter`. Expect ~2–4 pp retrieval improvement on well-named
-  catalogs; ~3× latency cost.
+  and `IntentRouter`. An empty `ToolVectorStore` takes the encoder's width
+  (1024 for bge-large) on the first `add_tools`; to `load` a saved index, pass
+  that width as `dim`. The gain and the latency cost depend on your catalog
+  and hardware; measure them with `calibrate.py`.
 * **Swap the backend**: `ToolVectorStore` can be replaced with a Chroma-
   backed store implementing the same `add_tools`/`search` surface.
 * **Threshold calibration**: collect ≥100 (query, ground-truth-tool) pairs
-  and sweep `threshold` in `IntentRouter` to maximise F1. Typical optimum:
-  0.22–0.32 for MiniLM-L6.
+  and sweep `threshold` in `IntentRouter` to maximise F1:
+  `python calibrate.py --labels my_labels.jsonl` (format in its docstring).
+  The optimum depends on how your users phrase requests against your tool
+  summaries, so calibrate on real requests.
 * **Remote schemas**: pass a `fetcher` callable into `LazySchemaLoader` that
   calls an MCP server's `tools/list` on demand instead of loading from disk.
 

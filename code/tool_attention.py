@@ -1,10 +1,14 @@
 """ToolAttention: the top-level middleware orchestrator.
 
-Wire into LangGraph / LangChain 1.0 as:
+Call it around each model turn:
 
     ta = ToolAttention(store, loader, router, token_counter=count)
-    ...
-    agent.set_middleware(before_model=ta.before_model, after_model=ta.after_model)
+    result = ta.before_model(user_message)       # tools to offer this turn
+    ...                                          # call the model with them
+    err = ta.after_model(result.active_ids, requested_tool)
+
+To use it inside LangGraph or LangChain, call these from your framework's own
+before/after-model hook (see the README).
 
 The `before_model` hook rewrites the prompt to carry only the Phase-1
 summary pool plus Phase-2 full schemas for the routed active set.
